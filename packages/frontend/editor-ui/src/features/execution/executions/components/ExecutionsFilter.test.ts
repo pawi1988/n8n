@@ -12,6 +12,10 @@ import type { ExecutionFilterType } from '../executions.types';
 import { createComponentRenderer } from '@/__tests__/render';
 import * as telemetryModule from '@/app/composables/useTelemetry';
 import type { Telemetry } from '@/app/plugins/telemetry';
+import type { MockInstance } from 'vitest';
+import * as restApiClient from '@n8n/rest-api-client';
+
+vi.mock('@n8n/rest-api-client');
 
 vi.mock('vue-router', () => ({
 	useRoute: () =>
@@ -50,6 +54,7 @@ const defaultFilterState: ExecutionFilterType = {
 	endDate: '',
 	metadata: [{ key: '', value: '', exactMatch: false }],
 	vote: 'all',
+	workflowVersionId: 'all',
 };
 
 const workflowDataFactory = (): IWorkflowShortResponse => ({
@@ -267,6 +272,130 @@ describe('ExecutionsFilter', () => {
 			const tooltip = getTooltip();
 			expect(tooltip).toHaveTextContent('Upgrade plan to filter executions by custom data');
 			expect(tooltip).toHaveTextContent('View plans');
+		});
+	});
+
+	describe('version filter', () => {
+		const workflowId = faker.string.uuid();
+
+		type ExecutionVersion = { versionId: string; name: string | null; createdAt: string };
+		const makeVersions = (count: number): ExecutionVersion[] =>
+			Array.from({ length: count }, (_, i) => ({
+				versionId: faker.string.uuid(),
+				createdAt: `2025-10-${String(10 + i).padStart(2, '0')}T10:00:00.000Z`,
+				name: i === 0 ? 'Named version' : null,
+			}));
+
+		let makeRestApiRequestSpy: MockInstance;
+
+		beforeEach(() => {
+			makeRestApiRequestSpy = vi.spyOn(restApiClient, 'makeRestApiRequest');
+		});
+
+		it('should not show version select when no workflowId is provided', async () => {
+			const { getByTestId, queryByTestId } = renderComponent();
+
+			await userEvent.click(getByTestId('executions-filter-button'));
+
+			expect(queryByTestId('executions-filter-version-select')).not.toBeInTheDocument();
+		});
+
+		it('should show version select when workflowId is provided and versions exist', async () => {
+			makeRestApiRequestSpy.mockResolvedValue(makeVersions(3));
+
+			const { getByTestId } = renderComponent({
+				props: { workflowId },
+			});
+
+			await userEvent.click(getByTestId('executions-filter-button'));
+			await waitFor(() => {
+				expect(getByTestId('executions-filter-version-select')).toBeInTheDocument();
+			});
+		});
+
+		it('should not show version select when version fetch returns empty', async () => {
+			makeRestApiRequestSpy.mockResolvedValue([]);
+
+			const { getByTestId, queryByTestId } = renderComponent({
+				props: { workflowId },
+			});
+
+			await userEvent.click(getByTestId('executions-filter-button'));
+
+			expect(queryByTestId('executions-filter-version-select')).not.toBeInTheDocument();
+		});
+
+		it('should emit filter with workflowVersionId when a version is selected', async () => {
+			const versions = makeVersions(2);
+			makeRestApiRequestSpy.mockResolvedValue(versions);
+
+			const { getByTestId, emitted } = renderComponent({
+				props: { workflowId },
+			});
+
+			await userEvent.click(getByTestId('executions-filter-button'));
+			await waitFor(() => {
+				expect(getByTestId('executions-filter-version-select')).toBeInTheDocument();
+			});
+
+			await userEvent.click(getByTestId('executions-filter-version-select'));
+			const options = getByTestId('executions-filter-version-select').querySelectorAll('li');
+			// First option is "Any version"
+			await userEvent.click(options[1]);
+
+			const filterChangedEvents = emitted().filterChanged;
+			expect(filterChangedEvents).toBeDefined();
+			const lastEvent = filterChangedEvents[filterChangedEvents.length - 1] as [
+				ExecutionFilterType,
+			];
+			expect(lastEvent[0].workflowVersionId).toBe(versions[0].versionId);
+		});
+
+		it('should reset version filter when workflowId changes', async () => {
+			const versions = makeVersions(2);
+			makeRestApiRequestSpy.mockResolvedValue(versions);
+
+			const { getByTestId, emitted, rerender } = renderComponent({
+				props: { workflowId },
+			});
+
+			await userEvent.click(getByTestId('executions-filter-button'));
+			await waitFor(() => {
+				expect(getByTestId('executions-filter-version-select')).toBeInTheDocument();
+			});
+
+			// Select a version
+			await userEvent.click(getByTestId('executions-filter-version-select'));
+			const options = getByTestId('executions-filter-version-select').querySelectorAll('li');
+			await userEvent.click(options[1]);
+
+			// Change workflowId
+			const newWorkflowId = faker.string.uuid();
+			makeRestApiRequestSpy.mockResolvedValue(makeVersions(1));
+			await rerender({ workflowId: newWorkflowId });
+
+			await waitFor(() => {
+				const filterChangedEvents = emitted().filterChanged;
+				const lastEvent = filterChangedEvents[filterChangedEvents.length - 1] as [
+					ExecutionFilterType,
+				];
+				expect(lastEvent[0].workflowVersionId).toBe('all');
+			});
+		});
+
+		it('should not show version select when version fetch fails', async () => {
+			makeRestApiRequestSpy.mockRejectedValue(new Error('Not found'));
+
+			const { getByTestId, queryByTestId } = renderComponent({
+				props: { workflowId },
+			});
+
+			await userEvent.click(getByTestId('executions-filter-button'));
+			await waitFor(() => {
+				expect(makeRestApiRequestSpy).toHaveBeenCalled();
+			});
+
+			expect(queryByTestId('executions-filter-version-select')).not.toBeInTheDocument();
 		});
 	});
 });
