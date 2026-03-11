@@ -10,8 +10,11 @@ import { ParseValidateHandler } from '../parse-validate-handler';
 // Mock the workflow-sdk module
 jest.mock('@n8n/workflow-sdk', () => ({
 	parseWorkflowCodeToBuilder: jest.fn(),
+	parseWorkflowCode: jest.fn(),
 	validateWorkflow: jest.fn(),
+	validateSimplifiedJS: jest.fn(),
 	workflow: { fromJSON: jest.fn() },
+	transpileWorkflowJS: jest.fn(),
 	stripImportStatements: jest.fn((code: string) => code),
 }));
 
@@ -19,6 +22,17 @@ jest.mock('@n8n/workflow-sdk', () => ({
 const mockParseWorkflowCodeToBuilder = parseWorkflowCodeToBuilder as jest.Mock;
 const mockValidateWorkflow = validateWorkflow as jest.Mock;
 const mockFromJSON = workflow.fromJSON as jest.Mock;
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const {
+	transpileWorkflowJS: mockTranspileWorkflowJS,
+	parseWorkflowCode: mockParseWorkflowCode,
+	validateSimplifiedJS: mockValidateSimplifiedJS,
+} = require('@n8n/workflow-sdk') as {
+	transpileWorkflowJS: jest.Mock;
+	parseWorkflowCode: jest.Mock;
+	validateSimplifiedJS: jest.Mock;
+};
 
 describe('ParseValidateHandler', () => {
 	let handler: ParseValidateHandler;
@@ -312,6 +326,98 @@ describe('ParseValidateHandler', () => {
 			const context = handler.getErrorContext(code, 'error at line 4');
 
 			expect(context).not.toContain('HINT:');
+		});
+	});
+
+	describe('parseAndValidate with useSimplifiedSyntax', () => {
+		let simplifiedHandler: ParseValidateHandler;
+
+		beforeEach(() => {
+			simplifiedHandler = new ParseValidateHandler({ useSimplifiedSyntax: true });
+		});
+
+		it('should use transpileWorkflowJS when useSimplifiedSyntax is enabled', async () => {
+			const mockWorkflow = {
+				id: 'test',
+				name: 'Compiled',
+				nodes: [{ name: 'Start' }],
+				connections: {},
+			};
+
+			mockValidateSimplifiedJS.mockReturnValue({ valid: true, errors: [], ruleResults: [] });
+			mockTranspileWorkflowJS.mockReturnValue({
+				code: 'const sdk = workflow("test", "Compiled");',
+				errors: [],
+			});
+			mockParseWorkflowCode.mockReturnValue(mockWorkflow);
+
+			const code = 'onManual(async () => { })';
+			const result = await simplifiedHandler.parseAndValidate(code);
+
+			expect(mockValidateSimplifiedJS).toHaveBeenCalledWith(code);
+			expect(mockTranspileWorkflowJS).toHaveBeenCalledWith(code);
+			expect(mockParseWorkflowCode).toHaveBeenCalledWith(
+				'const sdk = workflow("test", "Compiled");',
+			);
+			expect(result.workflow).toEqual(mockWorkflow);
+			expect(result.warnings).toHaveLength(0);
+			// Should NOT use the SDK parser
+			expect(mockParseWorkflowCodeToBuilder).not.toHaveBeenCalled();
+		});
+
+		it('should throw when simplified compiler returns errors', async () => {
+			mockValidateSimplifiedJS.mockReturnValue({ valid: true, errors: [], ruleResults: [] });
+			mockTranspileWorkflowJS.mockReturnValue({
+				code: '',
+				errors: [
+					{ line: 3, message: 'Unexpected token' },
+					{ line: null, message: 'Missing trigger' },
+				],
+			});
+
+			await expect(simplifiedHandler.parseAndValidate('bad code')).rejects.toThrow(
+				'Line 3: Unexpected token\nLine ?: Missing trigger',
+			);
+		});
+
+		it('should throw when DSL validation fails before compilation', async () => {
+			mockValidateSimplifiedJS.mockReturnValue({
+				valid: false,
+				errors: [
+					{
+						line: 1,
+						message: 'Missing trigger callback',
+						suggestion: 'Use onManual(async () => { ... })',
+					},
+				],
+				ruleResults: [],
+			});
+
+			await expect(simplifiedHandler.parseAndValidate('const x = 1')).rejects.toThrow(
+				'Line 1: Missing trigger callback — Use onManual(async () => { ... })',
+			);
+
+			// Should NOT proceed to compilation
+			expect(mockTranspileWorkflowJS).not.toHaveBeenCalled();
+		});
+
+		it('should not use transpileWorkflowJS when useSimplifiedSyntax is false', async () => {
+			const mockBuilder = {
+				regenerateNodeIds: jest.fn(),
+				validate: jest.fn().mockReturnValue({ valid: true, errors: [], warnings: [] }),
+				generatePinData: jest.fn(),
+				toJSON: jest.fn().mockReturnValue({ id: 'test', name: 'Test', nodes: [], connections: {} }),
+			};
+
+			mockParseWorkflowCodeToBuilder.mockReturnValue(mockBuilder);
+			mockValidateWorkflow.mockReturnValue({ valid: true, errors: [], warnings: [] });
+
+			// Default handler has useSimplifiedSyntax: false
+			await handler.parseAndValidate('const w = {}');
+
+			expect(mockTranspileWorkflowJS).not.toHaveBeenCalled();
+			expect(mockValidateSimplifiedJS).not.toHaveBeenCalled();
+			expect(mockParseWorkflowCodeToBuilder).toHaveBeenCalled();
 		});
 	});
 

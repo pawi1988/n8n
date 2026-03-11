@@ -196,6 +196,11 @@ export class ToolDispatchHandler {
 			}
 		}
 
+		// Capture source code from text editor when workflow is ready
+		if (workflowReady && !sourceCode && textEditorHandler) {
+			sourceCode = textEditorHandler.getWorkflowCode() ?? undefined;
+		}
+
 		return {
 			workflow,
 			workflowReady,
@@ -363,6 +368,7 @@ export class ToolDispatchHandler {
 						toolCallId: toolCall.id,
 						displayTitle,
 						status: 'completed',
+						result: resultStr,
 					} as ToolProgressChunk,
 				],
 			};
@@ -450,6 +456,7 @@ export class ToolDispatchHandler {
 						toolCallId: toolCall.id,
 						displayTitle,
 						status: 'completed',
+						result: content,
 					} as ToolProgressChunk,
 				],
 			};

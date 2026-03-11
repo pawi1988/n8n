@@ -7,8 +7,15 @@
  */
 
 import type { Logger } from '@n8n/backend-common';
-import { parseWorkflowCodeToBuilder, validateWorkflow, workflow } from '@n8n/workflow-sdk';
-import type { WorkflowJSON } from '@n8n/workflow-sdk';
+import {
+	transpileWorkflowJS,
+	validateSimplifiedJS,
+	parseWorkflowCode,
+	parseWorkflowCodeToBuilder,
+	validateWorkflow,
+	workflow,
+} from '@n8n/workflow-sdk';
+import type { WorkflowJSON, CompilerError, SimplifiedValidationResult } from '@n8n/workflow-sdk';
 
 import type { ParseAndValidateResult, ValidationWarning } from '../types';
 import { stripImportStatements } from '../utils/extract-code';
@@ -20,6 +27,8 @@ export interface ParseValidateHandlerConfig {
 	logger?: Logger;
 	/** Whether to generate pin data for new nodes. Defaults to true. */
 	generatePinData?: boolean;
+	/** Whether to use the simplified JS compiler instead of SDK parser. */
+	useSimplifiedSyntax?: boolean;
 }
 
 /**
@@ -40,10 +49,12 @@ interface ValidationIssue {
 export class ParseValidateHandler {
 	private logger?: Logger;
 	private generatePinData: boolean;
+	private useSimplifiedSyntax: boolean;
 
 	constructor(config: ParseValidateHandlerConfig = {}) {
 		this.logger = config.logger;
 		this.generatePinData = config.generatePinData ?? true;
+		this.useSimplifiedSyntax = config.useSimplifiedSyntax ?? false;
 	}
 
 	/**
@@ -124,6 +135,33 @@ export class ParseValidateHandler {
 		code: string,
 		currentWorkflow?: WorkflowJSON,
 	): Promise<ParseAndValidateResult> {
+		// Use simplified compiler when enabled
+		if (this.useSimplifiedSyntax) {
+			// Step 1: Validate DSL structure (catches issues with actionable suggestions)
+			const validation: SimplifiedValidationResult = validateSimplifiedJS(code);
+			if (!validation.valid) {
+				throw new Error(
+					validation.errors
+						.map(
+							(e) =>
+								`Line ${e.line ?? '?'}: ${e.message}${e.suggestion ? ` — ${e.suggestion}` : ''}`,
+						)
+						.join('\n'),
+				);
+			}
+
+			// Step 2: Compile to SDK code
+			const result = transpileWorkflowJS(code);
+			if (result.errors.length > 0) {
+				throw new Error(
+					result.errors.map((e: CompilerError) => `Line ${e.line ?? '?'}: ${e.message}`).join('\n'),
+				);
+			}
+
+			const workflowJson = parseWorkflowCode(result.code);
+			return { workflow: workflowJson as WorkflowJSON, warnings: [] };
+		}
+
 		// Strip import statements before parsing - SDK functions are available as globals
 		const codeToParse = stripImportStatements(code);
 

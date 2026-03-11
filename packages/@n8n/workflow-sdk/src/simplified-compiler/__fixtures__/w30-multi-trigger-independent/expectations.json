@@ -1,0 +1,7 @@
+{
+	"nodes": {
+		"GET api.warehouse.io/v1/inventory": {
+			"items": [{ "lowStockCount": 3, "totalProducts": 150 }]
+		}
+	}
+}

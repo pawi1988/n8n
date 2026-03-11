@@ -1,0 +1,15 @@
+{
+	"nodes": {
+		"GET sheets.googleapis.com/v4/spreadsh...": {
+			"items": [
+				{
+					"values": [
+						{ "0": "John", "1": "john@test.com", "2": "New" },
+						{ "0": "Jane", "1": "jane@test.com", "2": "Contacted" },
+						{ "0": "Bob", "1": "bob@test.com", "2": "New" }
+					]
+				}
+			]
+		}
+	}
+}
