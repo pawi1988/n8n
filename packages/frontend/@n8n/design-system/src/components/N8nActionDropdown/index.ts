@@ -1,2 +1,3 @@
-import N8nActionDropdown from './ActionDropdown.vue';
-export default N8nActionDropdown;
+import N8nDropdown from '../N8nDropdown';
+
+export default N8nDropdown;
