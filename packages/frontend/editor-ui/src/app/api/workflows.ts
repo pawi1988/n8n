@@ -10,6 +10,10 @@ import type {
 } from '@/features/execution/executions/executions.types';
 import type { IRestApiContext } from '@n8n/rest-api-client';
 import type {
+	WorkflowDependenciesBatchResponse,
+	WorkflowDependencyCountsBatchResponse,
+} from '@n8n/api-types';
+import type {
 	ExecutionFilters,
 	ExecutionOptions,
 	ExecutionSummary,
@@ -50,6 +54,28 @@ export async function getWorkflows(
 		...(options ? options : {}),
 		...(select ? { select: JSON.stringify(select) } : {}),
 	});
+}
+
+export async function getWorkflowDependencyCounts(context: IRestApiContext, workflowIds: string[]) {
+	return await makeRestApiRequest<WorkflowDependencyCountsBatchResponse>(
+		context,
+		'POST',
+		'/workflows/dependency-counts',
+		{ workflowIds },
+	);
+}
+
+export async function getResourceDependencies(
+	context: IRestApiContext,
+	resourceIds: string[],
+	resourceType: 'workflow' | 'credentialId' | 'dataTableId',
+) {
+	return await makeRestApiRequest<WorkflowDependenciesBatchResponse>(
+		context,
+		'POST',
+		'/workflows/resource-dependencies',
+		{ resourceIds, resourceType },
+	);
 }
 
 export async function getWorkflowsWithNodesIncluded(context: IRestApiContext, nodeTypes: string[]) {
