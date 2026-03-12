@@ -1,4 +1,5 @@
 import { Logger } from '@n8n/backend-common';
+import { WorkflowsConfig } from '@n8n/config';
 import { WorkflowRepository } from '@n8n/db';
 import { Service } from '@n8n/di';
 import type { Response } from 'express';
@@ -20,6 +21,7 @@ import { NodeTypes } from '@/node-types';
 import * as WebhookHelpers from '@/webhooks/webhook-helpers';
 import { WebhookService } from '@/webhooks/webhook.service';
 import * as WorkflowExecuteAdditionalData from '@/workflow-execute-additional-data';
+import { WorkflowPublishedDataService } from '@/workflows/workflow-published-data.service';
 import { WorkflowStaticDataService } from '@/workflows/workflow-static-data.service';
 
 /**
@@ -35,6 +37,8 @@ export class LiveWebhooks implements IWebhookManager {
 		private readonly webhookService: WebhookService,
 		private readonly workflowRepository: WorkflowRepository,
 		private readonly workflowStaticDataService: WorkflowStaticDataService,
+		private readonly workflowsConfig: WorkflowsConfig,
+		private readonly workflowPublishedDataService: WorkflowPublishedDataService,
 	) {}
 
 	async getWebhookMethods(path: string) {
@@ -44,15 +48,24 @@ export class LiveWebhooks implements IWebhookManager {
 	async findAccessControlOptions(path: string, httpMethod: IHttpRequestMethods) {
 		const webhook = await this.findWebhook(path, httpMethod);
 
-		const workflowData = await this.workflowRepository.findOne({
-			where: { id: webhook.workflowId },
-			select: ['nodes'],
-		});
+		let nodes: INode[] | undefined;
+
+		if (this.workflowsConfig.useWorkflowPublicationService) {
+			const publishedData = await this.workflowPublishedDataService.getPublishedWorkflowData(
+				webhook.workflowId,
+			);
+			nodes = publishedData?.nodes;
+		} else {
+			const workflowData = await this.workflowRepository.findOne({
+				where: { id: webhook.workflowId },
+				select: ['nodes'],
+			});
+			nodes = workflowData?.nodes;
+		}
 
 		const isChatWebhookNode = (type: string, webhookId?: string) =>
 			type === CHAT_TRIGGER_NODE_TYPE && `${webhookId}/chat` === path;
 
-		const nodes = workflowData?.nodes;
 		const webhookNode = nodes?.find(
 			({ type, parameters, typeVersion, webhookId }) =>
 				(parameters?.path === path &&
@@ -94,48 +107,75 @@ export class LiveWebhooks implements IWebhookManager {
 			});
 		}
 
-		const workflowData = await this.workflowRepository.findOne({
-			where: { id: webhook.workflowId },
-			relations: {
-				activeVersion: true,
-				shared: true,
-			},
-		});
+		let nodes: INode[];
+		let connections: IWorkflowBase['connections'];
+		let activeWorkflowData: IWorkflowBase;
+		let workflowName: string;
+		let staticData: IWorkflowBase['staticData'];
+		let settings: IWorkflowBase['settings'];
+		let isActive: boolean;
+		let ownerProjectId: string | undefined;
 
-		if (workflowData === null) {
-			throw new NotFoundError(`Could not find workflow with id "${webhook.workflowId}"`);
-		}
-
-		if (!workflowData.activeVersion) {
-			throw new NotFoundError(
-				`Active version not found for workflow with id "${webhook.workflowId}"`,
+		if (this.workflowsConfig.useWorkflowPublicationService) {
+			const publishedData = await this.workflowPublishedDataService.getPublishedWorkflowData(
+				webhook.workflowId,
 			);
+			if (publishedData === null) {
+				throw new NotFoundError(
+					`Published version not found for workflow with id "${webhook.workflowId}"`,
+				);
+			}
+			({ nodes, connections } = publishedData);
+			workflowName = publishedData.name;
+			staticData = publishedData.staticData;
+			settings = publishedData.settings;
+			isActive = true;
+			ownerProjectId = publishedData.shared.find(
+				(share) => share.role === 'workflow:owner',
+			)?.projectId;
+
+			const workflowEntity = await this.workflowRepository.findOne({
+				where: { id: webhook.workflowId },
+			});
+			if (!workflowEntity) {
+				throw new NotFoundError(`Could not find workflow with id "${webhook.workflowId}"`);
+			}
+			activeWorkflowData = { ...workflowEntity, nodes, connections };
+		} else {
+			const workflowData = await this.workflowRepository.findOne({
+				where: { id: webhook.workflowId },
+				relations: { activeVersion: true, shared: true },
+			});
+			if (workflowData === null) {
+				throw new NotFoundError(`Could not find workflow with id "${webhook.workflowId}"`);
+			}
+			if (!workflowData.activeVersion) {
+				throw new NotFoundError(
+					`Active version not found for workflow with id "${webhook.workflowId}"`,
+				);
+			}
+			({ nodes, connections } = workflowData.activeVersion);
+			workflowName = workflowData.name;
+			staticData = workflowData.staticData;
+			settings = workflowData.settings;
+			isActive = workflowData.activeVersionId !== null;
+			ownerProjectId = workflowData.shared.find(
+				(share) => share.role === 'workflow:owner',
+			)?.projectId;
+			activeWorkflowData = { ...workflowData, nodes, connections };
 		}
-
-		const { nodes, connections } = workflowData.activeVersion;
-
-		// Create a clean workflowData object with only activeVersion nodes/connections
-		// This prevents any downstream code from accidentally using the draft nodes
-		const activeWorkflowData: IWorkflowBase = {
-			...workflowData,
-			nodes,
-			connections,
-		};
 
 		const workflow = new Workflow({
 			id: webhook.workflowId,
-			name: workflowData.name,
+			name: workflowName,
 			nodes,
 			connections,
-			active: workflowData.activeVersionId !== null,
+			active: isActive,
 			nodeTypes: this.nodeTypes,
-			staticData: workflowData.staticData,
-			settings: workflowData.settings,
+			staticData,
+			settings,
 		});
 
-		const ownerProjectId = workflowData.shared.find(
-			(share) => share.role === 'workflow:owner',
-		)?.projectId;
 		const additionalData = await WorkflowExecuteAdditionalData.getBase({
 			projectId: ownerProjectId,
 		});

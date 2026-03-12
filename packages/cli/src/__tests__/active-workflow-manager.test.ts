@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/unbound-method */
 import { mockLogger } from '@n8n/backend-test-utils';
-import type { WorkflowEntity, WorkflowHistory, WorkflowRepository } from '@n8n/db';
+import type { WorkflowsConfig } from '@n8n/config';
+import type { WorkflowEntity, WorkflowRepository } from '@n8n/db';
 import { mock } from 'jest-mock-extended';
 import type { ActiveWorkflows, InstanceSettings } from 'n8n-core';
 import type {
@@ -26,6 +27,7 @@ describe('ActiveWorkflowManager', () => {
 	const instanceSettings = mock<InstanceSettings>({ isMultiMain: false });
 	const nodeTypes = mock<NodeTypes>();
 	const workflowRepository = mock<WorkflowRepository>();
+	const workflowsConfig = mock<WorkflowsConfig>({ useWorkflowPublicationService: false });
 
 	beforeEach(() => {
 		jest.clearAllMocks();
@@ -45,6 +47,7 @@ describe('ActiveWorkflowManager', () => {
 			mock(),
 			instanceSettings,
 			mock(),
+			workflowsConfig,
 			mock(),
 			mock(),
 			mock(),
@@ -138,19 +141,7 @@ describe('ActiveWorkflowManager', () => {
 			Object.assign(instanceSettings, { isLeader: true });
 		});
 
-		test('should use active version when calling executeErrorWorkflow on activation failure', async () => {
-			// Create different nodes for draft vs active version
-			const draftNodes = [
-				{
-					id: 'draft-node-1',
-					name: 'Draft Webhook',
-					type: 'n8n-nodes-base.webhook',
-					typeVersion: 1,
-					position: [0, 0] as [number, number],
-					parameters: {},
-				},
-			];
-
+		test('should use activeVersion nodes when calling executeErrorWorkflow on activation failure', async () => {
 			const activeNodes = [
 				{
 					id: 'active-node-1',
@@ -162,24 +153,11 @@ describe('ActiveWorkflowManager', () => {
 				},
 			];
 
-			const activeVersion = mock<WorkflowHistory>({
-				versionId: 'v1',
-				workflowId: 'workflow-1',
-				nodes: activeNodes,
-				connections: {},
-				authors: 'test-user',
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			});
-
 			const workflowEntity = mock<WorkflowEntity>({
 				id: 'workflow-1',
 				name: 'Test Workflow',
 				active: true,
-				activeVersionId: activeVersion.versionId,
-				nodes: draftNodes,
-				connections: {},
-				activeVersion,
+				activeVersion: { nodes: activeNodes, connections: {} },
 			});
 
 			workflowRepository.findById.mockResolvedValue(workflowEntity);
@@ -236,9 +214,10 @@ describe('ActiveWorkflowManager', () => {
 				workflowExecutionService,
 				instanceSettings,
 				mock(),
-				mock(),
+				workflowsConfig,
 				mock(),
 				eventService,
+				mock(),
 				mock(),
 			);
 		});
@@ -261,10 +240,14 @@ describe('ActiveWorkflowManager', () => {
 					additionalData,
 					mode,
 					activation,
+					async () => workflowData,
 				);
 				const context = getTriggerFunctions(workflow, node, additionalData, mode, activation);
 
 				context.emit(triggerData);
+
+				// emit is now async (loads fresh workflow data), so wait for promises to settle
+				await new Promise((resolve) => setTimeout(resolve, 0));
 
 				expect(workflowStaticDataService.saveStaticData).toHaveBeenCalledWith(workflow);
 				expect(workflowExecutionService.runWorkflow).toHaveBeenCalledWith(
@@ -275,8 +258,6 @@ describe('ActiveWorkflowManager', () => {
 					mode,
 					undefined,
 				);
-
-				await new Promise((resolve) => setTimeout(resolve, 0));
 
 				expect(eventService.emit).toHaveBeenCalledWith('workflow-executed', {
 					workflowId: workflowData.id,
@@ -316,6 +297,7 @@ describe('ActiveWorkflowManager', () => {
 					additionalData,
 					mode,
 					activation,
+					async () => workflowData,
 				);
 				const context = getTriggerFunctions(workflow, node, additionalData, mode, activation);
 
@@ -353,6 +335,7 @@ describe('ActiveWorkflowManager', () => {
 					additionalData,
 					mode,
 					activation,
+					async () => workflowData,
 				);
 				const context = getTriggerFunctions(workflow, node, additionalData, mode, activation);
 

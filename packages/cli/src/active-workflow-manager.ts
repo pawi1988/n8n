@@ -62,6 +62,7 @@ import * as WebhookHelpers from '@/webhooks/webhook-helpers';
 import { WebhookService } from '@/webhooks/webhook.service';
 import * as WorkflowExecuteAdditionalData from '@/workflow-execute-additional-data';
 import { WorkflowExecutionService } from '@/workflows/workflow-execution.service';
+import { WorkflowPublishedDataService } from '@/workflows/workflow-published-data.service';
 import { WorkflowStaticDataService } from '@/workflows/workflow-static-data.service';
 import { formatWorkflow } from '@/workflows/workflow.formatter';
 
@@ -96,6 +97,7 @@ export class ActiveWorkflowManager {
 		private readonly push: Push,
 		private readonly eventService: EventService,
 		private readonly storageConfig: StorageConfig,
+		private readonly workflowPublishedDataService: WorkflowPublishedDataService,
 	) {
 		this.logger = this.logger.scoped(['workflow-activation']);
 	}
@@ -238,39 +240,59 @@ export class ActiveWorkflowManager {
 	 * deregister those webhooks from external services.
 	 */
 	async clearWebhooks(workflowId: WorkflowId) {
-		const workflowData = await this.workflowRepository.findOne({
-			where: { id: workflowId },
-			relations: { activeVersion: true },
-		});
+		let nodes: INode[];
+		let connections: IWorkflowBase['connections'];
+		let name: string;
+		let staticData: IWorkflowBase['staticData'];
+		let settings: IWorkflowBase['settings'];
 
-		if (workflowData === null) {
-			throw new UnexpectedError('Could not find workflow', { extra: { workflowId } });
-		}
-
-		if (!workflowData.activeVersion) {
-			throw new UnexpectedError('Active version not found for workflow', {
-				extra: { workflowId },
+		if (this.workflowsConfig.useWorkflowPublicationService) {
+			const publishedData =
+				await this.workflowPublishedDataService.getPublishedWorkflowData(workflowId);
+			if (!publishedData) {
+				throw new UnexpectedError('Published version not found for workflow', {
+					extra: { workflowId },
+				});
+			}
+			({ nodes, connections } = publishedData);
+			name = publishedData.name;
+			staticData = publishedData.staticData;
+			settings = publishedData.settings;
+		} else {
+			const workflowData = await this.workflowRepository.findOne({
+				where: { id: workflowId },
+				relations: { activeVersion: true },
 			});
+			if (workflowData === null) {
+				throw new UnexpectedError('Could not find workflow', { extra: { workflowId } });
+			}
+			if (!workflowData.activeVersion) {
+				throw new UnexpectedError('Active version not found for workflow', {
+					extra: { workflowId },
+				});
+			}
+			({ nodes, connections } = workflowData.activeVersion);
+			name = workflowData.name;
+			staticData = workflowData.staticData;
+			settings = workflowData.settings;
 		}
-
-		const { nodes, connections } = workflowData.activeVersion;
 
 		const workflow = new Workflow({
 			id: workflowId,
-			name: workflowData.name,
+			name,
 			nodes,
 			connections,
 			active: true,
 			nodeTypes: this.nodeTypes,
-			staticData: workflowData.staticData,
-			settings: workflowData.settings,
+			staticData,
+			settings,
 		});
 
 		const mode = 'internal';
 
 		const additionalData = await WorkflowExecuteAdditionalData.getBase({
 			workflowId: workflow.id,
-			workflowSettings: workflowData.settings,
+			workflowSettings: settings,
 		});
 
 		const webhooks = WebhookHelpers.getWorkflowWebhooks(workflow, additionalData, undefined, true);
@@ -293,6 +315,7 @@ export class ActiveWorkflowManager {
 		additionalData: IWorkflowExecuteAdditionalData,
 		mode: WorkflowExecuteMode,
 		activation: WorkflowActivateMode,
+		resolveWorkflowData: () => Promise<IWorkflowBase>,
 	): IGetExecutePollFunctions {
 		return (workflow: Workflow, node: INode) => {
 			const __emit = (
@@ -302,13 +325,17 @@ export class ActiveWorkflowManager {
 			) => {
 				this.logger.debug(`Received event to trigger execution for workflow "${workflow.name}"`);
 				void this.workflowStaticDataService.saveStaticData(workflow);
-				const executePromise = this.workflowExecutionService.runWorkflow(
-					workflowData,
-					node,
-					data,
-					additionalData,
-					mode,
-					responsePromise,
+
+				const executePromise = resolveWorkflowData().then(
+					async (freshWorkflowData) =>
+						await this.workflowExecutionService.runWorkflow(
+							freshWorkflowData,
+							node,
+							data,
+							additionalData,
+							mode,
+							responsePromise,
+						),
 				);
 
 				if (donePromise) {
@@ -344,6 +371,7 @@ export class ActiveWorkflowManager {
 		additionalData: IWorkflowExecuteAdditionalData,
 		mode: WorkflowExecuteMode,
 		activation: WorkflowActivateMode,
+		resolveWorkflowData: () => Promise<IWorkflowBase>,
 	): IGetExecuteTriggerFunctions {
 		return (workflow: Workflow, node: INode) => {
 			const emit = (
@@ -354,13 +382,16 @@ export class ActiveWorkflowManager {
 				this.logger.debug(`Received trigger for workflow "${workflow.name}"`);
 				void this.workflowStaticDataService.saveStaticData(workflow);
 
-				const executePromise = this.workflowExecutionService.runWorkflow(
-					workflowData,
-					node,
-					data,
-					additionalData,
-					mode,
-					responsePromise,
+				const executePromise = resolveWorkflowData().then(
+					async (freshWorkflowData) =>
+						await this.workflowExecutionService.runWorkflow(
+							freshWorkflowData,
+							node,
+							data,
+							additionalData,
+							mode,
+							responsePromise,
+						),
 				);
 
 				void executePromise.then((executionId) => {
@@ -460,6 +491,34 @@ export class ActiveWorkflowManager {
 		executeErrorWorkflow(workflowData, fullRunData, mode);
 	}
 
+	/**
+	 * Load the published workflow nodes/connections from the
+	 * `workflow_published_version` table. The passed-in workflow is used
+	 * for all other fields (staticData, settings, etc.).
+	 *
+	 * TODO: Add error handling / fallback strategy for transient DB failures.
+	 */
+	private async loadPublishedWorkflowData(
+		initialWorkflowData: IWorkflowDb,
+	): Promise<IWorkflowBase> {
+		const publishedData = await this.workflowPublishedDataService.getPublishedWorkflowData(
+			initialWorkflowData.id,
+		);
+
+		if (!publishedData) {
+			throw new UnexpectedError('Published version not found for workflow', {
+				extra: { workflowId: initialWorkflowData.id },
+			});
+		}
+
+		return {
+			...initialWorkflowData,
+			name: publishedData.name,
+			nodes: publishedData.nodes,
+			connections: publishedData.connections,
+		};
+	}
+
 	private isActivationInProgress = false;
 
 	/**
@@ -527,14 +586,35 @@ export class ActiveWorkflowManager {
 				},
 			);
 
-			if (!dbWorkflow.activeVersion) {
-				throw new UnexpectedError('Active version not found for workflow', {
-					extra: { workflowId: dbWorkflow.id },
-				});
+			let errorNodes: INode[];
+			let errorConnections: IWorkflowBase['connections'];
+
+			if (this.workflowsConfig.useWorkflowPublicationService) {
+				const publishedData = await this.workflowPublishedDataService.getPublishedWorkflowData(
+					dbWorkflow.id,
+				);
+				if (!publishedData) {
+					throw new UnexpectedError('Published version not found for workflow', {
+						extra: { workflowId: dbWorkflow.id },
+					});
+				}
+				errorNodes = publishedData.nodes;
+				errorConnections = publishedData.connections;
+			} else {
+				if (!dbWorkflow.activeVersion) {
+					throw new UnexpectedError('Active version not found for workflow', {
+						extra: { workflowId: dbWorkflow.id },
+					});
+				}
+				errorNodes = dbWorkflow.activeVersion.nodes;
+				errorConnections = dbWorkflow.activeVersion.connections;
 			}
 
-			const { nodes, connections } = dbWorkflow.activeVersion;
-			const workflowForError = { ...dbWorkflow, nodes, connections };
+			const workflowForError = {
+				...dbWorkflow,
+				nodes: errorNodes,
+				connections: errorConnections,
+			};
 
 			// eslint-disable-next-line @typescript-eslint/no-unsafe-argument
 			this.executeErrorWorkflow(error, workflowForError, 'internal');
@@ -622,23 +702,47 @@ export class ActiveWorkflowManager {
 		const shouldAddTriggersAndPollers = this.shouldAddTriggersAndPollers();
 
 		try {
-			if (['init', 'leadershipChange'].includes(activationMode) && !dbWorkflow.activeVersion) {
-				this.logger.debug(
-					`Skipping workflow ${formatWorkflow(dbWorkflow)} as it is no longer active`,
-					{ workflowId: dbWorkflow.id },
+			let nodes: INode[];
+			let connections: IWorkflowBase['connections'];
+
+			if (this.workflowsConfig.useWorkflowPublicationService) {
+				const publishedData = await this.workflowPublishedDataService.getPublishedWorkflowData(
+					dbWorkflow.id,
 				);
 
-				return added;
+				if (['init', 'leadershipChange'].includes(activationMode) && !publishedData) {
+					this.logger.debug(
+						`Skipping workflow ${formatWorkflow(dbWorkflow)} as it is no longer active`,
+						{ workflowId: dbWorkflow.id },
+					);
+					return added;
+				}
+
+				if (!publishedData) {
+					throw new UnexpectedError('Published version not found for workflow', {
+						extra: { workflowId: dbWorkflow.id },
+					});
+				}
+
+				({ nodes, connections } = publishedData);
+			} else {
+				if (['init', 'leadershipChange'].includes(activationMode) && !dbWorkflow.activeVersion) {
+					this.logger.debug(
+						`Skipping workflow ${formatWorkflow(dbWorkflow)} as it is no longer active`,
+						{ workflowId: dbWorkflow.id },
+					);
+					return added;
+				}
+
+				if (!dbWorkflow.activeVersion) {
+					throw new UnexpectedError('Active version not found for workflow', {
+						extra: { workflowId: dbWorkflow.id },
+					});
+				}
+
+				({ nodes, connections } = dbWorkflow.activeVersion);
 			}
 
-			// Get workflow data from the active version
-			if (!dbWorkflow.activeVersion) {
-				throw new UnexpectedError('Active version not found for workflow', {
-					extra: { workflowId: dbWorkflow.id },
-				});
-			}
-
-			const { nodes, connections } = dbWorkflow.activeVersion;
 			dbWorkflow.nodes = nodes;
 			dbWorkflow.connections = connections;
 
@@ -680,11 +784,19 @@ export class ActiveWorkflowManager {
 				);
 			}
 
+			// When the flag is on, trigger/poller emit callbacks re-read the published
+			// version from the DB so they pick up updates without deactivate/reactivate.
+			// When the flag is off, they use the in-memory workflowData (same as before).
+			const resolveWorkflowData = this.workflowsConfig.useWorkflowPublicationService
+				? async () => await this.loadPublishedWorkflowData(dbWorkflow)
+				: async () => dbWorkflow as IWorkflowBase;
+
 			if (shouldAddTriggersAndPollers) {
 				added.triggersAndPollers = await this.addTriggersAndPollers(dbWorkflow, workflow, {
 					activationMode,
 					executionMode: 'trigger',
 					additionalData,
+					resolveWorkflowData,
 				});
 			}
 
@@ -968,10 +1080,12 @@ export class ActiveWorkflowManager {
 			activationMode,
 			executionMode,
 			additionalData,
+			resolveWorkflowData,
 		}: {
 			activationMode: WorkflowActivateMode;
 			executionMode: WorkflowExecuteMode;
 			additionalData: IWorkflowExecuteAdditionalData;
+			resolveWorkflowData: () => Promise<IWorkflowBase>;
 		},
 	) {
 		const getTriggerFunctions = this.getExecuteTriggerFunctions(
@@ -979,6 +1093,7 @@ export class ActiveWorkflowManager {
 			additionalData,
 			executionMode,
 			activationMode,
+			resolveWorkflowData,
 		);
 
 		const getPollFunctions = this.getExecutePollFunctions(
@@ -986,6 +1101,7 @@ export class ActiveWorkflowManager {
 			additionalData,
 			executionMode,
 			activationMode,
+			resolveWorkflowData,
 		);
 
 		if (workflow.getTriggerNodes().length === 0 && workflow.getPollNodes().length === 0) {
